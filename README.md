@@ -1,313 +1,224 @@
 # Haqdaar
 
-Fair aid, from request to delivery. Every act of aid becomes a tamper-evident
-receipt that can be verified offline, and a second organisation co-signs the record.
+A tamper-evident aid ledger for charities, from a paper form to a delivered meal, co-signed by a second NGO.
 
-Built for CodeStorm, Hack Day Karachi. All demo people and CNICs are invented.
+**[Watch the demo video](https://drive.google.com/file/d/1ufyBQSBTCvjp48eHPJzWpT2g1AWiXbKy/view)**
 
-## Run it locally
+## The problem
 
-```bash
-cp .env.example .env        # add GEMINI_API_KEY, or leave empty for the mock reader
-docker compose up --build
+Many charities still take aid requests on paper, so the same family can be registered twice while another is missed.
+Branches and organisations cannot compare their lists without showing each other private data.
+And when records live in one organisation's database, a donor has no way to tell whether they were changed later.
+
+## What it does
+
+1. **Capture.** A volunteer types a request or photographs the paper form. With no signal, it waits on the phone and is
+   sent later; a retry never creates a second record.
+2. **Read.** Gemini turns the photo into fields. A person confirms every photo before it counts.
+3. **Match.** Likely duplicates are flagged with reasons ("Same phone number", "Name 100% similar"). A person decides;
+   the system never rejects anyone. Matches with another NGO show only that a match exists, not the record.
+4. **Pass.** An approved family gets a signed QR pass. The phone checks the signature without a network, and a second
+   delivery on the same day is noticed when it syncs.
+5. **Forecast.** Kitchens log meals and see tomorrow's number with the reason: the average of the last four same weekdays.
+
+## The one idea
+
+Every step is appended to a ledger, with one hash chain per branch. Each entry contains the hash of the entry before it,
+so a careless edit breaks the chain.
+
+That does not stop the operator, who could rewrite an entry and recompute every hash after it. So a second NGO runs a
+**witness**: a separate service with its own key and its own copy. It recomputes every chain and compares it with what it
+signed last time. If history was rewritten or rolled back, it refuses to sign and says where.
+
+```mermaid
+flowchart LR
+  subgraph NGO["First NGO: the operator"]
+    A1["branch-1 #1"] --> A2["branch-1 #2"] --> A3["branch-1 #3"]
+    B1["branch-2 #1"] --> B2["branch-2 #2"]
+  end
+  A3 --> R["Root hash of all branches"]
+  B2 --> R
+  R --> W{"Second NGO's witness:<br/>is everything I signed<br/>before still the same?"}
+  W -->|yes| S["Signs the root,<br/>keeps a copy"]
+  W -->|no| X["Refuses to sign<br/>and says where"]
 ```
 
-Open **http://localhost:3000**. Everything goes through that one address
-(`/api/*` is the API, `/witness-svc/*` is the witness).
+Anyone can repeat the check. The `/verify` page downloads the ledger and recomputes it in the visitor's own browser,
+using a witness key pinned in the app and never taken from the server being checked.
 
-| Service | Direct URL (for debugging) |
+## Architecture
+
+```mermaid
+flowchart TD
+  Web["web<br/>Next.js PWA, offline queue"] -->|"/api"| API["api<br/>Fastify, TypeScript"]
+  API -->|"one transaction:<br/>record + ledger entry"| PG[("postgres")]
+  PG -->|"unpublished entries"| Relay["relay<br/>(inside api)"]
+  Relay --> Redis[["redis stream"]]
+  Relay -.->|webhook| N8N["n8n<br/>alerts"]
+  Redis --> AI["ai<br/>FastAPI workers:<br/>read, match, forecast"]
+  AI -->|"photo"| Gemini["Gemini API"]
+  AI -->|"results"| API
+  Witness["witness<br/>second NGO, own key"] -->|"download ledger,<br/>send signature"| API
+```
+
+How one request moves through it:
+
+1. The API saves the request and a `request.created` ledger entry in one transaction. The ledger is also the outbox, so
+   if Redis is down, events wait and go out later in order.
+2. The relay publishes the entry to a Redis stream. The AI worker reads the form and posts the fields back
+   (`form.extracted`). A photo then waits for a person (`form.confirmed`).
+3. The matcher compares it with known families. The result is `request.approved`, or `duplicate.flagged` and then a
+   person's `review.decided`.
+4. `pass.issued` and `delivery.completed` follow. Logging meals (`meal.logged`) triggers `forecast.published`.
+5. The witness signs, which adds `ledger.witnessed`.
+
+| Folder | What is in it |
 | --- | --- |
-| Web app | http://localhost:3000 |
-| API | http://localhost:4000/health |
-| AI workers | http://localhost:8000/health |
-| Witness (second NGO) | http://localhost:7000/public-key |
-| n8n | http://localhost:5678 |
+| `web/` | Next.js app: intake, requests, review, scan, dashboard, verify |
+| `api/` | All routes, the ledger (`src/ledger.ts`), the relay, and the attack and restore scripts |
+| `ai/` | Form reader, blank-photo check, matcher, forecaster |
+| `witness/` | The second NGO's service. It shares no code with the API |
+| `db/` | Schema and invented demo data |
+| `n8n/` | Two alert workflows |
+| `scripts/` | Smoke test and the handwriting test tools |
 
-To reset the data: `docker compose down -v` and start again.
+## Privacy
 
-## The one idea: a verifiable aid ledger
+- **No raw CNIC is stored in the database.** A CNIC (Pakistan's 13-digit national ID number) becomes a keyed token on
+  arrival, and only that token and the last four digits are kept. NGOs are compared by token.
+- **No names, CNICs or phone numbers are in the ledger.** That is why it can be exported and checked by anyone.
+- **The pass carries no name, CNIC or phone number.**
+- Names, phone numbers and addresses are kept in the NGO's own database, because staff need them.
+- A form photo can show a full CNIC. It is deleted once a person confirms the form.
+- A CNIC typed offline stays unencrypted in that phone's browser until it syncs.
 
-Nothing is "updated" silently. Every step (request, extraction, flag, decision,
-delivery, forecast) is appended to a `ledger` table. Each row stores the hash of
-the row before it, so editing history breaks the chain.
+## What we measured
 
-```
-PWA --> API --(one transaction)--> tables + ledger row (in that branch's chain)
-                                        |
-                                 relay (outbox) --> Redis Stream --> AI workers --> API
-                                        |
-                                        +--> n8n webhook --> Telegram
+**Smoke test (you can run it):** 41 checks walk the whole flow on a fresh local stack, including the lost-backup
+restore and the rewrite attack.
 
-Witness (second NGO, own machine, own key)
-   every night: download ledger -> recompute -> compare with what it signed before
-                -> sign the root of all branch heads -> keep its own copy
-```
+**Handwriting (measured during the hackathon).** 12 generated forms with samples of real handwriting pasted in, read by
+`gemini-3.1-flash-lite`:
 
-- **The ledger is the outbox.** A record and its event commit together. If Redis
-  is down, events wait and go out later, in order.
-- **One chain per branch.** `branch-1`, `branch-2`, ... and `hq`. A write locks only
-  its own branch, so branches never wait for each other. One root hash covers them all.
-- **The API is the only writer.** Workers read the database and send results
-  back through `/internal/*`.
-- **The ledger holds no personal data.** That is why it can be exported, verified by
-  a donor in their own browser (`/verify`), and copied by the witness.
-- **CNICs are never stored.** Only a keyed hash (HMAC) is kept, and that token is
-  the only thing compared across NGOs.
-- **A hash chain alone does not stop the operator**, who could rewrite a whole chain
-  and recompute every hash. The witness does: it refuses to sign if anything it
-  signed before has changed or gone missing.
-- **Witness keys are pinned** in `web/lib/pins.ts` and the API's `WITNESS_KEYS`.
-  They are never read from the database being checked.
-
-## Event chain
-
-| Event | Written when | Who reacts |
-| --- | --- | --- |
-| `request.created` | A form is submitted (typed or photo) | Extractor |
-| `form.extracted` | Fields are read; those under 0.8 are listed. A blank photo carries the code `blank_photo` | Volunteer, for every photo |
-| `form.confirmed` | A person confirms a photo; a typed form passes automatically | Matcher |
-| `duplicate.flagged` | A match scores 0.60 or more, or a cross-NGO token matches | n8n, reviewer |
-| `request.approved` | No match: a new family is created | |
-| `review.decided` | A reviewer merges or keeps as new | |
-| `record.corrected` | A mistake is fixed later; old and new values are both kept | |
-| `pass.issued` | A signed QR pass is created for a family | |
-| `delivery.completed` | A pass is scanned and aid handed over | |
-| `meal.logged` | A kitchen logs cooked and served | Forecaster |
-| `forecast.published` | Tomorrow's meals per location are computed | |
-| `ledger.witnessed` | The witness's signature is accepted | |
-| `ledger.restored` | Lost events were brought back from the witness's copy | |
-
-## File map
-
-| File | What it does |
-| --- | --- |
-| `db/init.sql` | Schema. Read the comment on `ledger` first. |
-| `db/seed.sql` | Two NGOs, four kitchens, 60 days of meals, two families for the duplicate demo. |
-| `api/src/ledger.ts` | Per-branch hash chains: `append()`, `verifyChains()`, `rootOf()`. The heart of the system. |
-| `api/src/crypto.ts` | CNIC/phone tokens (HMAC), the Ed25519-signed pass, witness signature check. |
-| `api/src/relay.ts` | Outbox relay: ledger rows to Redis Streams and to n8n. |
-| `api/src/index.ts` | All routes. Public first, ledger and witness next, `/internal/*` at the bottom. |
-| `api/src/attack.ts`, `lose-tail.ts`, `restore.ts` | Demo scripts: rewrite a chain, lose recent events, restore them. |
-| `witness/src/index.ts` | The second organisation's service. Shares no code or secret with the API. |
-| `ai/app/extractor.py` | Form photo to JSON with Gemini. Mock mode when there is no key. |
-| `ai/app/blank.py` | Local check for a blank photo, before Gemini is called. |
-| `ai/app/matcher.py` | Name normalisation, scoring with reasons, cross-NGO token check. |
-| `ai/app/forecaster.py` | Same-weekday average. Simple on purpose. |
-| `ai/app/main.py` | Redis consumer group and dispatch. |
-| `web/lib/outbox.ts` | Offline queue in IndexedDB with idempotent retry. |
-| `web/lib/pins.ts` | Pinned witness public keys. |
-| `web/app/*/page.tsx` | One page per step: intake, requests, review, scan, dashboard, verify. |
-| `web/app/NgoSwitcher.tsx` | The "Acting as" dropdown. A demo aid, not a login. |
-| `n8n/duplicate-alert.workflow.json` | Telegram alert when a duplicate is flagged. |
-| `n8n/nightly-witness.workflow.json` | Calls the witness every night at 11 pm; alerts if it refuses to sign. |
-
-For both n8n files: Workflows, Import from file, add a Telegram credential and chat id,
-then activate. The workflow files were written by hand and not imported in a real n8n.
-
-## Demo script
-
-1. **Intake**, type: name `Mohd Aslam`, father `Gulam Rasul`, phone `0321-1234567`,
-   address `H 12 St 4 Sector 33`, area `Korangi`, family size `6`.
-   Turn Wi-Fi off first to show "1 waiting to sync", then turn it on.
-2. **Review**: flagged against "Muhammad Aslam" with reasons. Merge.
-3. **Intake** again: name `Rukhsana Bibi`, CNIC `42101-1234567-1`.
-   **Review** shows "Registered with another organisation": a token match, no record.
-   Now switch **Acting as** (top right) to "Second NGO (demo)". Its Requests list is empty:
-   it cannot see Saylani's records. Submit name `M Aslam`, CNIC `42201-9876543-1` and its
-   Review shows the same flag in the other direction.
-4. **Requests**: issue a pass for an approved family. **Scan pass**: paste or scan it,
-   record a delivery. Change one character and it is rejected.
-5. **Dashboard**: tomorrow's meals and why. Log today's meals to see it update.
-6. **Verify ledger**: "Download and verify", then "Ask the witness to sign now". All green.
-7. **Attack.** Play a dishonest operator who rewrites a decision and recomputes every hash:
-
-   ```bash
-   docker compose exec api npm run attack
-   ```
-
-   Verify again: chains still "intact", witness banner red ("History was rewritten").
-   Ask the witness to sign: it refuses and says where. One party alone cannot rewrite history.
-
-Optional, on a fresh reset (`docker compose down -v && docker compose up`), because the
-attack above cannot be undone:
-
-8. **Lost backup.** After the witness has signed once:
-
-   ```bash
-   docker compose exec api npm run lose-tail    # Verify shows: ledger is behind the witness
-   docker compose exec api npm run restore      # events come back from the witness's copy
-   ```
-
-   Verify is green again and the ledger shows a `ledger.restored` event.
-
-## Go live on Google Cloud (one VM, one HTTPS link)
-
-A single small VM runs the same Docker Compose stack, with Caddy in front for HTTPS.
-Run on 25 December 2026; the certificate came through on the first try.
-
-```bash
-# 1. On your laptop. Pick your own project id.
-gcloud config set project YOUR_PROJECT_ID
-gcloud services enable compute.googleapis.com
-gcloud compute instances create khidmat \
-  --zone=asia-south1-a --machine-type=e2-medium \
-  --image-family=ubuntu-2204-lts --image-project=ubuntu-os-cloud \
-  --boot-disk-size=30GB --tags=khidmat-web \
-  --no-service-account --no-scopes      # a break-in on the VM gets no cloud credentials
-gcloud compute firewall-rules create khidmat-web \
-  --allow=tcp:80,tcp:443 --target-tags=khidmat-web
-
-# 2. Note the external IP, e.g. 34.93.10.20
-gcloud compute instances describe khidmat --zone=asia-south1-a \
-  --format='get(networkInterfaces[0].accessConfigs[0].natIP)'
-
-# 3. Copy the project and log in. Zip a folder named khidmat, WITHOUT .env, test-forms/ and node_modules/
-gcloud compute scp khidmat.zip khidmat:~ --zone=asia-south1-a
-gcloud compute ssh khidmat --zone=asia-south1-a
-
-# 4. On the VM
-curl -fsSL https://get.docker.com | sudo sh
-sudo apt-get install -y unzip && unzip khidmat.zip && cd khidmat
-cp .env.example .env && nano .env      # see "Before you share the link" below
-
-# 5. Start. Replace dots in the IP with dashes: 34.93.10.20 -> 34-93-10-20.sslip.io
-sudo DOMAIN=34-93-10-20.sslip.io docker compose \
-  -f docker-compose.yml -f docker-compose.live.yml up -d --build
-```
-
-Your link is `https://34-93-10-20.sslip.io`. The first load takes a minute or two
-while the web app builds and Caddy gets its certificate.
-
-`sslip.io` is a free service that points that name at your IP, so no domain purchase
-is needed. If the certificate fails (shared-domain rate limits are possible), point a
-domain you own at the IP and use it as `DOMAIN` instead.
-
-**Before you share the link**
-
-- In `.env`, change `REGISTRY_KEY` and `INTERNAL_TOKEN` to long random values.
-  If you change `REGISTRY_KEY`, the two seeded demo families stop matching; either keep
-  it for the demo or edit the key inside `db/seed.sql` to the same value.
-- **There is no login.** Anyone with the link can submit and read requests. Keep only
-  invented data on it, and stop the VM after judging.
-- Only ports 80 and 443 are opened by the firewall rule above. Do not open 4000, 5432,
-  5678, 6379 or 7000.
-- n8n is not exposed by this setup. To reach it: `gcloud compute ssh khidmat --zone=asia-south1-a -- -L 5678:localhost:5678`
-  and open http://localhost:5678.
-- To delete everything and stop paying:
-  `gcloud compute instances delete khidmat --zone=asia-south1-a --quiet && gcloud compute firewall-rules delete khidmat-web --quiet`
-
-**A real second witness.** The honest version is the witness on a different machine:
-copy only the `witness/` folder to a second VM (or the other developer's laptop), run it
-with `API_URL=https://<your link>/api` and its own secret `WITNESS_SEED`, put the public
-key it prints into `web/lib/pins.ts` and the API's `WITNESS_KEYS`, and remove the
-`witness` service from the main compose file.
-
-## Who builds what next
-
-**Dev A (web):** Urdu labels and RTL polish, service worker for a cached app shell,
-unmet-need view on the dashboard, test every page on a phone over the HTTPS link.
-
-**Dev B (backend and AI):** test the extractor on real handwritten forms and tune
-the prompt, add blocking to the matcher, Urdu forecast explanation with Gemini,
-login and roles, import the two n8n workflows.
-
-## Known limits (say these before a judge asks)
-
-- **No login yet.** The "Acting as" switcher only picks which NGO's view the browser
-  shows; the API trusts the `ngo_id` it is sent. Real use needs login, with the NGO taken
-  from the session on the server.
-- **The ledger proves records were not changed later.** It does not prove a record was
-  true when written. That is what the confirm screen, review and corrections are for.
-- **In this compose file the witness runs on the same machine as the API.** It has its
-  own key and its own storage, but a real witness is a different organisation's server.
-- **A witness only protects what it has signed.** Events written since the last
-  signature (up to a day, with the nightly schedule) are not yet covered.
-- **Restore from the witness recovers the ledger only.** Names and addresses come back
-  from the database's own backups (Postgres WAL archiving), which this project does not set up.
-- **The pass is a bearer token.** Whoever holds the QR can present it. Offline it
-  proves the pass is real; a second delivery the same day is caught on sync.
-- **Cross-NGO matching here is one shared database with one key.** In production the
-  token registry is its own service run by a neutral party.
-- **Gemini's confidence is self-reported**, not measured accuracy. It only decides which fields are
-  highlighted: a person confirms every photo, and the photo is deleted after that.
-- **Handwritten Urdu is often misread, and the highlight does not catch it.** In our test 22 of 58 fields
-  were wrong, and 19 of those had a confidence of 0.8 or more. That is why a person checks every field.
-- **The blank-photo check was tuned on generated images**, not on real phone photos. A retaken photo is
-  a new request; the blank one stays in the list, with its photo, until someone fills it in.
-- **Phone camera and the verify page need HTTPS** (or localhost). The deployed link has it.
-- **Use a paid Gemini tier for real forms.** Free-tier content may be used by Google.
-- **Next.js 14.2.35 with the image endpoint disabled.** Upgrade to 15 before any real use.
-- **A CNIC typed offline waits on the phone.** It stays unencrypted in that browser's storage until
-  the request syncs, because the key that turns it into a token must stay on the server.
-- **A failed worker job is dropped, not retried.** See `finally: xack` in `ai/app/main.py`.
-
-## What was tested
-
-`docker compose up` runs all seven services. `bash scripts/smoke.sh` walks the whole demo
-script with curl on a fresh local stack (41 checks, mock reader). It ends with the attack, so run
-`docker compose down -v` afterwards.
-
-Earlier, against real Postgres and Redis without Docker:
-
-- Idempotent submit, fuzzy match with reasons, cross-NGO match, confirm, review,
-  correction, pass sign and forged-pass reject, delivery repeat count, forecast.
-- Per-branch chains (4 chains), witness sign, forged and unknown witness rejected.
-- Acting as each NGO: lists are scoped to that NGO, and the cross-NGO flag appears in
-  both directions without either side seeing the other's record.
-- Lost tail: verify shows "behind", witness refuses, restore brings 3 events back,
-  `ledger.restored` is written, witness signs again.
-- Rewrite attack: chains still verify, verify shows "rewritten", witness refuses.
-- Single chain throughput: about 1,100 to 1,300 appends per second on a 2-core machine
-  (ledger insert only, local connection).
-- Web: production build passes, and the `/api` and `/witness-svc` proxy routes work.
-
-In a browser (Chromium on a laptop): every page, both organisations, offline intake and
-delivery, photo upload, and the attack turning Verify red.
-
-Blank photos: once, given a blank sheet, Gemini invented a whole family with 95-99% confidence. Now a
-local check stops blank photos before Gemini, and Gemini must first say whether anything is filled in.
-
-Gemini was called live, on synthetic forms only. `node scripts/read-forms.mjs` sends every photo in
-`test-forms/` and prints what was read.
-
-On the live HTTPS link: every page, both proxies, witness signing, and the smoke test without the attack.
-
-Handwriting: 12 generated forms, see "Test data" below.
-
-Not tested: forms filled in by real applicants, both n8n workflow imports, and camera scanning (it needs Chrome on Android; other
-browsers are asked to paste the pass text).
-
-## Test data
-
-`scripts/make-forms.py` draws our form and pastes in real handwriting: Urdu words from
-IIIT-INDIC-HW-WORDS-Urdu and digits from MNIST. `scripts/score-forms.py` sends the forms through the
-local pipeline and compares the result with the answer key. The images stay in `test-forms/`, which is
-git-ignored; none are published here or on the live site.
-
-Result on 12 forms with `gemini-3.1-flash-lite` (exact match):
-
-| Field | Exact | Detail |
+| Field | Exactly right | Detail |
 | --- | --- | --- |
 | CNIC | 12 of 12 | 156 of 156 digits |
 | Phone | 10 of 11 | 120 of 121 digits |
 | Name | 6 of 12 | 16 of 24 words |
 | Area | 7 of 11 | |
 | Address | 1 of 12 | 14 of 36 words |
-| Father's name | not scored | The answer key is in Urdu; the reader is asked for Roman letters |
 
-All 26 fields left empty came back empty. The one crossed-out word was read as part of the name. Telling the reader to ignore
-crossed-out words did not change that, so the prompt was left as it was.
+The AI read CNIC digits well but names poorly. Its own confidence did not help: of 22 wrong fields, 19 had a confidence
+of 0.8 or more. And once, given a blank photo, it invented a whole family with 95 to 99% confidence.
 
-What this does not show: the Urdu words are random dictionary words, not people's names or real
-addresses, by 8 writers, and only cleanly scanned words were used. MNIST digits are not how people here
-write a CNIC. Twelve forms is a small sample.
+**That is why a person confirms every form photo.** A local check now also stops blank photos before the AI sees them.
 
-The Urdu words are from https://ilocr.iiit.ac.in/dataset/24, licensed CC BY 4.0; we cropped, resized and
-recoloured them. Please cite:
+**Ledger speed (measured during the hackathon):** about 1,100 to 1,300 entries per second on one chain, on a 2-core
+machine. This is the ledger insert alone, over a local connection.
 
-- S. Gongidi, C. V. Jawahar. "iiit-indic-hw-words: A Dataset for Indic Handwritten Text Recognition."
-  ICDAR 2021, pp. 444-459.
-- K. Dutta, P. Krishnan, M. Mathew, C. V. Jawahar. "Offline handwriting recognition on Devanagari using a
-  new benchmark dataset." DAS 2018, pp. 25-30.
-- K. Dutta, P. Krishnan, M. Mathew, C. V. Jawahar. "Towards spotting and recognition of handwritten words
-  in Indic scripts." ICFHR 2018, pp. 32-37.
+<details>
+<summary>Handwriting data and credits</summary>
+
+`scripts/make-forms.py` draws the forms and `scripts/score-forms.py` scores them. The images are not published here.
+The Urdu words are random dictionary words, not names or addresses, and the digits are from MNIST. The words come from
+[IIIT-INDIC-HW-WORDS-Urdu](https://ilocr.iiit.ac.in/dataset/24) (CC BY 4.0); we cropped, resized and recoloured them.
+
+- S. Gongidi, C. V. Jawahar. "iiit-indic-hw-words: A Dataset for Indic Handwritten Text Recognition." ICDAR 2021,
+  pp. 444-459.
+- K. Dutta, P. Krishnan, M. Mathew, C. V. Jawahar. "Offline handwriting recognition on Devanagari using a new benchmark
+  dataset." DAS 2018, pp. 25-30.
+- K. Dutta, P. Krishnan, M. Mathew, C. V. Jawahar. "Towards spotting and recognition of handwritten words in Indic
+  scripts." ICFHR 2018, pp. 32-37.
+
+</details>
+
+## Honest limits
+
+- **There is no login.** The "Acting as" switcher is a demo aid, and the API trusts the NGO it is told. Do not put real
+  data in it.
+- **In the demo the witness runs on the same machine**, with a demo key made from a seed published in this repo. A real
+  witness needs its own server and its own secret.
+- **Real field handwriting is untested.** Twelve generated forms is a small sample.
+- **The ledger shows that a record was changed later, not that it was true when written.**
+- **The witness protects only what it has signed.** Newer entries are not covered until it signs again.
+- **Restore brings back the ledger only**, not names and addresses. Those need normal database backups.
+- **A pass works for whoever holds it.**
+- **Cross-NGO matching uses one shared database and key here.** In real use, a neutral party should run it.
+- **A failed AI job is dropped, not retried.** The n8n workflows were written by hand and never imported into n8n.
+- **Next.js 14 needs an upgrade before any real use.**
+
+## Run it locally
+
+You need Docker with Compose. The smoke test also needs bash, curl and Node.
+
+```bash
+git clone https://github.com/EponymousBearer/haqdaar.git
+cd haqdaar
+cp .env.example .env
+docker compose up --build
+```
+
+Open **http://localhost:3000**. Without a `GEMINI_API_KEY` in `.env`, a mock reader is used and everything else works the
+same. If port 8000 is taken, set `AI_HOST_PORT` in `.env`.
+
+To see a duplicate, open **Intake** and submit this invented person: name `Mohd Aslam`, father `Gulam Rasul`, phone
+`0321-1234567`, area `Korangi`, family size `6`. **Review** will flag it against "Muhammad Aslam".
+
+Run the smoke test on a fresh stack. `down -v` deletes the local demo data:
+
+```bash
+docker compose down -v
+docker compose up -d --build
+bash scripts/smoke.sh
+```
+
+The hackathon demo ran on one Google Cloud VM, which is no longer online. The steps are in the
+[hackathon version of this README](https://github.com/EponymousBearer/haqdaar/blob/v0.1-hackathon/README.md#go-live-on-google-cloud-one-vm-one-https-link).
+
+## Try the attack yourself
+
+Play a dishonest operator with full access to the database. Start from a fresh stack (`docker compose down -v`, then
+`docker compose up -d --build`) and wait until http://localhost:3000 opens.
+
+**1. Make some history, then ask the witness to sign.** In **Intake**, submit the invented person from the section above.
+In **Review**, merge the request into the family it matches. Then:
+
+```bash
+curl -X POST http://localhost:3000/witness-svc/run
+```
+
+You should see `"ok":true,"signed":true`.
+
+**2. Lose the newest entries, as if an old backup was restored.**
+
+```bash
+docker compose exec api npm run lose-tail
+curl -X POST http://localhost:3000/witness-svc/run
+```
+
+The witness refuses: `The ledger is behind what I signed`. Bring the entries back from its copy, and it signs again:
+
+```bash
+docker compose exec api npm run restore
+curl -X POST http://localhost:3000/witness-svc/run
+```
+
+**3. Rewrite history.** This flips your merge decision to "not a duplicate" and recomputes every hash in that chain.
+
+```bash
+docker compose exec api npm run attack
+curl http://localhost:3000/api/ledger/verify
+curl -X POST http://localhost:3000/witness-svc/run
+```
+
+The chains still look perfect (`"intact":true`), but the check also says `"rewritten_after_witness":true`, and the
+witness refuses: `History was rewritten`. The **Verify ledger** page shows the same in red.
+
+The attack cannot be undone. `docker compose down -v` gives you a clean start.
+
+## Team
+
+Muhammad Adnan and Khalid. Built in 8 hours at CodeStorm, Hack Day Karachi (MLH).
+
+Released under the [MIT License](LICENSE). Every person and CNIC in this repo is invented, and the organisation names in
+the seed data are demo labels.

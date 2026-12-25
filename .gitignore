@@ -5,5 +5,7 @@ __pycache__/
 dump.rdb
 *.zip
 *.tsbuildinfo
+# Handwriting test images and datasets: never publish
 test-forms/
+*.npz
 .playwright-mcp/

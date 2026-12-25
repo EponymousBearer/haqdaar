@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Walks the README demo script with curl. Run on a FRESH local stack:
+# Walks the whole demo with curl. Run on a FRESH local stack:
 #   docker compose down -v && docker compose up -d && bash scripts/smoke.sh
 # It ends with the rewrite attack, which cannot be undone, so reset again afterwards.
 # SKIP_ATTACK=1 leaves that out. On a server: WEB_URL=https://<link> SKIP_ATTACK=1 bash scripts/smoke.sh
