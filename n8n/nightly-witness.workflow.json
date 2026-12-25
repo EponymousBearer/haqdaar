@@ -1,0 +1,56 @@
+{
+  "name": "Khidmat witness: sign the ledger every night",
+  "nodes": [
+    {
+      "parameters": { "rule": { "interval": [{ "field": "cronExpression", "expression": "0 23 * * *" }] } },
+      "id": "schedule",
+      "name": "Every night at 11 pm",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [240, 300]
+    },
+    {
+      "parameters": { "method": "POST", "url": "http://witness:7000/run", "options": {} },
+      "id": "run",
+      "name": "Witness: verify and sign",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [460, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "typeValidation": "loose" },
+          "conditions": [
+            { "id": "refused", "leftValue": "={{ $json.ok }}", "rightValue": false, "operator": { "type": "boolean", "operation": "equals" } }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if",
+      "name": "Refused to sign?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [680, 300]
+    },
+    {
+      "parameters": {
+        "chatId": "REPLACE_WITH_CHAT_ID",
+        "text": "=Khidmat witness REFUSED to sign the ledger.\n{{ $json.reason }}",
+        "additionalFields": {}
+      },
+      "id": "telegram",
+      "name": "Alert both organisations",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [900, 280]
+    }
+  ],
+  "connections": {
+    "Every night at 11 pm": { "main": [[{ "node": "Witness: verify and sign", "type": "main", "index": 0 }]] },
+    "Witness: verify and sign": { "main": [[{ "node": "Refused to sign?", "type": "main", "index": 0 }]] },
+    "Refused to sign?": { "main": [[{ "node": "Alert both organisations", "type": "main", "index": 0 }], []] }
+  },
+  "settings": {}
+}

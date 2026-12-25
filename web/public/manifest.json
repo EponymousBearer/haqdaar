@@ -1,0 +1,9 @@
+{
+  "name": "Haqdaar",
+  "short_name": "Haqdaar",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#eaf0ec",
+  "theme_color": "#0c3b33",
+  "icons": [{ "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml" }]
+}

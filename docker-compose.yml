@@ -1,0 +1,99 @@
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: khidmat
+      POSTGRES_PASSWORD: khidmat
+      POSTGRES_DB: khidmat
+      TZ: Asia/Karachi
+      PGTZ: Asia/Karachi
+    ports: ["5432:5432"]
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./db/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+      - ./db/seed.sql:/docker-entrypoint-initdb.d/02-seed.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U khidmat"]
+      interval: 3s
+      retries: 20
+
+  redis:
+    image: redis:7
+    ports: ["6379:6379"]
+
+  api:
+    build: ./api
+    env_file: .env
+    environment:
+      DATABASE_URL: postgres://khidmat:khidmat@postgres:5432/khidmat
+      REDIS_URL: redis://redis:6379
+      N8N_WEBHOOK_URL: http://n8n:5678/webhook/khidmat-events
+      WITNESS_URL: http://witness:7000
+      PHOTO_DIR: /data/photos
+      TZ: Asia/Karachi
+    ports: ["4000:4000"]
+    volumes:
+      - ./api/src:/app/src
+      - photos:/data/photos
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_started }
+
+  ai:
+    build: ./ai
+    env_file: .env
+    environment:
+      DATABASE_URL: postgres://khidmat:khidmat@postgres:5432/khidmat
+      REDIS_URL: redis://redis:6379
+      API_URL: http://api:4000
+      PHOTO_DIR: /data/photos
+      TZ: Asia/Karachi
+    ports: ["${AI_HOST_PORT:-8000}:8000"]   # host side is for debugging only
+    volumes:
+      - ./ai/app:/srv/app
+      - photos:/data/photos
+    depends_on: [api]
+
+  # Stands in for a SECOND organisation. In real use this runs on their server,
+  # with their own WITNESS_SEED, and shares nothing with the services above.
+  witness:
+    build: ./witness
+    environment:
+      API_URL: http://api:4000
+      WITNESS_NAME: other-ngo
+      WITNESS_SEED: ${WITNESS_SEED:-dev-witness-seed}
+      DATA_DIR: /data
+      TZ: Asia/Karachi
+    ports: ["7000:7000"]
+    volumes:
+      - witnessdata:/data
+    depends_on: [api]
+
+  web:
+    build: ./web
+    environment:
+      TZ: Asia/Karachi
+      API_INTERNAL_URL: http://api:4000
+      WITNESS_INTERNAL_URL: http://witness:7000
+    ports: ["3000:3000"]
+    volumes:
+      - ./web/app:/app/app
+      - ./web/lib:/app/lib
+      - ./web/public:/app/public
+    depends_on: [api, witness]
+
+  n8n:
+    image: n8nio/n8n
+    ports: ["5678:5678"]
+    environment:
+      TZ: Asia/Karachi
+      GENERIC_TIMEZONE: Asia/Karachi   # n8n schedules ignore TZ
+      N8N_SECURE_COOKIE: "false"
+    volumes:
+      - n8ndata:/home/node/.n8n
+
+volumes:
+  pgdata:
+  photos:
+  n8ndata:
+  witnessdata:

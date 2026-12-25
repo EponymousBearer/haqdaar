@@ -1,0 +1,45 @@
+# Extra settings for a public server. Use together with the main file:
+#   DOMAIN=<your-host> docker compose -f docker-compose.yml -f docker-compose.live.yml up -d --build
+#
+# Only Caddy (80, 443) listens to the outside. The debug ports below are bound to the server
+# itself, so they stay closed whatever the cloud firewall allows (reach them with ssh -L).
+services:
+  postgres:
+    restart: unless-stopped
+    ports: !override ["127.0.0.1:5432:5432"]
+  redis:
+    restart: unless-stopped
+    ports: !override ["127.0.0.1:6379:6379"]
+  api:
+    restart: unless-stopped
+    ports: !override ["127.0.0.1:4000:4000"]
+  ai:
+    restart: unless-stopped
+    ports: !override ["127.0.0.1:${AI_HOST_PORT:-8000}:8000"]
+  witness:
+    restart: unless-stopped
+    ports: !override ["127.0.0.1:7000:7000"]
+  n8n:
+    restart: unless-stopped
+    ports: !override ["127.0.0.1:5678:5678"]
+  web:
+    restart: unless-stopped
+    ports: !override ["127.0.0.1:3000:3000"]
+    # Production build instead of the dev server, and no source mounts.
+    command: sh -c "npm run build && npm run start"
+    volumes: !reset []
+
+  # HTTPS in front of the web app. Caddy gets a certificate for DOMAIN by itself.
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    ports: ["80:80", "443:443"]
+    environment:
+      DOMAIN: ${DOMAIN:?set DOMAIN, e.g. 34-93-10-20.sslip.io}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddydata:/data
+    depends_on: [web]
+
+volumes:
+  caddydata:

@@ -1,0 +1,9 @@
+.env
+node_modules/
+.next/
+__pycache__/
+dump.rdb
+*.zip
+*.tsbuildinfo
+test-forms/
+.playwright-mcp/

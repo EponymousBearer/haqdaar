@@ -1,0 +1,53 @@
+{
+  "name": "Khidmat: duplicate alert",
+  "nodes": [
+    {
+      "parameters": { "httpMethod": "POST", "path": "khidmat-events", "options": {} },
+      "id": "webhook",
+      "name": "Khidmat events",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [240, 300],
+      "webhookId": "khidmat-events"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "typeValidation": "loose" },
+          "conditions": [
+            {
+              "id": "is-duplicate",
+              "leftValue": "={{ $json.body.type }}",
+              "rightValue": "duplicate.flagged",
+              "operator": { "type": "string", "operation": "equals" }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if",
+      "name": "Duplicate flagged?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [460, 300]
+    },
+    {
+      "parameters": {
+        "chatId": "REPLACE_WITH_CHAT_ID",
+        "text": "=Khidmat: possible duplicate needs review.\nTop match {{ Math.round($json.body.payload.top_score * 100) }}%{{ $json.body.payload.cross_ngo ? ' (another organisation)' : '' }}.\nOpen: http://localhost:3000/review",
+        "additionalFields": {}
+      },
+      "id": "telegram",
+      "name": "Tell the reviewer",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [680, 280]
+    }
+  ],
+  "connections": {
+    "Khidmat events": { "main": [[{ "node": "Duplicate flagged?", "type": "main", "index": 0 }]] },
+    "Duplicate flagged?": { "main": [[{ "node": "Tell the reviewer", "type": "main", "index": 0 }], []] }
+  },
+  "settings": {}
+}

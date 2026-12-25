@@ -1,0 +1,6 @@
+{$DOMAIN} {
+	# The production app uses no WebSockets, and Next 14 has an unpatched bug in handling them.
+	@websocket header Upgrade *
+	respond @websocket 400
+	reverse_proxy web:3000
+}
